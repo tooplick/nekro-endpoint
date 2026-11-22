@@ -1,15 +1,38 @@
 import { Hono } from "hono";
 import { eq, and } from "drizzle-orm";
-import { users, endpoints as endpointsTable, accessKeys, permissionGroups } from "../db/schema";
+import { users, endpoints as endpointsTable, accessKeys, permissionGroups, userSessions } from "../db/schema";
 import type { Bindings } from "../types";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import * as drizzleSchema from "../db/schema";
+import { isTargetUrlSafe, sanitizePath, isPathAllowed } from "../utils/security";
 
 type Variables = {
   db: DrizzleD1Database<typeof drizzleSchema>;
 };
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+
+const PLATFORM_KEY = /^(sec-[a-f0-9]{64}|ep-[a-f0-9]{32})$/;
+
+/**
+ * The visitor's headers minus anything that is a credential of this platform.
+ * Management keys, endpoint access keys and browser session tokens must never
+ * reach an upstream server; any other Authorization value is forwarded, so
+ * clients can still authenticate to the upstream through a proxy endpoint.
+ */
+async function forwardableHeaders(raw: Headers, db: DrizzleD1Database<typeof drizzleSchema>) {
+  const headers: Record<string, string> = Object.fromEntries(raw);
+  delete headers["host"];
+  delete headers["x-access-key"];
+  const bearer = /^bearer\s+(\S+)\s*$/i.exec(headers["authorization"] ?? "")?.[1];
+  if (bearer) {
+    const isPlatformCredential =
+      PLATFORM_KEY.test(bearer) ||
+      Boolean(await db.query.userSessions.findFirst({ where: eq(userSessions.sessionToken, bearer), columns: { id: true } }));
+    if (isPlatformCredential) delete headers["authorization"];
+  }
+  return headers;
+}
 
 /**
  * 端点执行层
@@ -41,10 +64,36 @@ app.all("/e/:username/*", async (c) => {
     return c.json({ error: "User not activated" }, 403);
   }
 
-  // 查找端点
-  const endpoint = await db.query.endpoints.findFirst({
-    where: and(eq(endpointsTable.ownerUserId, user.id), eq(endpointsTable.path, path)),
-  });
+  // 查找端点（支持前缀匹配用于 dynamicProxy）
+  // 先查找该用户的所有已发布端点
+  const allEndpoints = await db
+    .select()
+    .from(endpointsTable)
+    .where(and(eq(endpointsTable.ownerUserId, user.id), eq(endpointsTable.isPublished, true)));
+
+  // 查找最长匹配的端点路径
+  let endpoint: (typeof allEndpoints)[0] | undefined;
+  let matchedPath = "";
+
+  for (const ep of allEndpoints) {
+    // 对于 dynamicProxy，支持前缀匹配
+    if (ep.type === "dynamicProxy") {
+      if (path === ep.path || path.startsWith(ep.path + "/")) {
+        // 选择最长匹配
+        if (ep.path.length > matchedPath.length) {
+          endpoint = ep;
+          matchedPath = ep.path;
+        }
+      }
+    } else {
+      // 其他类型端点，精确匹配
+      if (path === ep.path) {
+        endpoint = ep;
+        matchedPath = ep.path;
+        break; // 精确匹配优先，直接退出
+      }
+    }
+  }
 
   if (!endpoint) {
     return c.json({ error: "Endpoint not found" }, 404);
@@ -141,9 +190,7 @@ app.all("/e/:username/*", async (c) => {
       });
 
       // 确保 Content-Type 包含 charset=utf-8
-      const finalContentType = contentType.includes("charset")
-        ? contentType
-        : `${contentType}; charset=utf-8`;
+      const finalContentType = contentType.includes("charset") ? contentType : `${contentType}; charset=utf-8`;
 
       return c.body(content, {
         headers: {
@@ -159,8 +206,9 @@ app.all("/e/:username/*", async (c) => {
       const finalUrl = targetUrl;
 
       // 准备请求头
+      // Configured headers (including an owner-set Authorization) override the visitor's.
       const proxyHeaders: Record<string, string> = {
-        ...Object.fromEntries(c.req.raw.headers),
+        ...(await forwardableHeaders(c.req.raw.headers, db)),
         ...headers,
       };
 
@@ -169,7 +217,7 @@ app.all("/e/:username/*", async (c) => {
         delete proxyHeaders[header.toLowerCase()];
       });
 
-      // 删除某些不应该转发的头
+      // 删除某些不应该转发的头（配置头也不能覆盖这两项）
       delete proxyHeaders["host"];
       delete proxyHeaders["x-access-key"];
 
@@ -178,6 +226,101 @@ app.all("/e/:username/*", async (c) => {
         const timeoutId = setTimeout(() => controller.abort(), timeout);
 
         const proxyResponse = await fetch(finalUrl, {
+          method: c.req.method,
+          headers: proxyHeaders,
+          body: c.req.method !== "GET" && c.req.method !== "HEAD" ? await c.req.raw.clone().arrayBuffer() : undefined,
+          signal: controller.signal,
+        });
+
+        clearTimeout(timeoutId);
+
+        // 转发响应
+        const responseHeaders: Record<string, string> = {};
+        proxyResponse.headers.forEach((value, key) => {
+          responseHeaders[key] = value;
+        });
+
+        return new Response(proxyResponse.body, {
+          status: proxyResponse.status,
+          headers: responseHeaders,
+        });
+      } catch (error: any) {
+        if (error.name === "AbortError") {
+          return c.json({ error: "Proxy timeout" }, 504);
+        }
+        return c.json({ error: "Proxy error", details: error.message }, 502);
+      }
+    }
+
+    case "dynamicProxy": {
+      const {
+        baseUrl,
+        autoAppendSlash = true,
+        headers = {},
+        removeHeaders = [],
+        timeout = 15000,
+        allowedPaths,
+      } = config;
+
+      // 安全检查：验证基础 URL
+      if (!isTargetUrlSafe(baseUrl)) {
+        return c.json({ error: "Base URL not allowed" }, 403);
+      }
+
+      // 提取子路径（总是移除端点路径前缀）
+      const fullPath = new URL(c.req.url).pathname; // /e/username/myrepo/assets/logo.png
+      const endpointPath = endpoint.path; // /myrepo
+      const prefix = `/e/${username}${endpointPath}`;
+
+      let subPath = fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : "";
+
+      // 路径安全检查
+      subPath = sanitizePath(subPath || "");
+
+      // 路径白名单检查
+      if (!isPathAllowed(subPath || "/", allowedPaths || [])) {
+        return c.json({ error: "Path not allowed" }, 403);
+      }
+
+      // 构造目标 URL：正确拼接 baseUrl 和 subPath
+      // 根据 autoAppendSlash 配置决定是否自动补充斜杠
+      let normalizedBaseUrl = baseUrl;
+      if (autoAppendSlash && !baseUrl.endsWith("/")) {
+        normalizedBaseUrl = baseUrl + "/";
+      }
+      let normalizedSubPath = subPath.startsWith("/") ? subPath.slice(1) : subPath;
+
+      const targetUrl = new URL(normalizedSubPath, normalizedBaseUrl);
+
+      // 复制查询参数（过滤鉴权参数）
+      const searchParams = new URL(c.req.url).searchParams;
+      searchParams.forEach((value, key) => {
+        if (key !== "access_key") {
+          targetUrl.searchParams.set(key, value);
+        }
+      });
+
+      // 准备请求头
+      // Configured headers (including an owner-set Authorization) override the visitor's.
+      const proxyHeaders: Record<string, string> = {
+        ...(await forwardableHeaders(c.req.raw.headers, db)),
+        ...headers,
+      };
+
+      // 移除指定的请求头
+      removeHeaders.forEach((header: string) => {
+        delete proxyHeaders[header.toLowerCase()];
+      });
+
+      // 删除某些不应该转发的头（配置头也不能覆盖这两项）
+      delete proxyHeaders["host"];
+      delete proxyHeaders["x-access-key"];
+
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeout);
+
+        const proxyResponse = await fetch(targetUrl.toString(), {
           method: c.req.method,
           headers: proxyHeaders,
           body: c.req.method !== "GET" && c.req.method !== "HEAD" ? await c.req.raw.clone().arrayBuffer() : undefined,
@@ -206,7 +349,7 @@ app.all("/e/:username/*", async (c) => {
     }
 
     case "script": {
-      // Script 端点在 Phase 2/3 实现
+      // Script 端点在 Phase 3 实现
       return c.json({ error: "Script endpoints not yet supported" }, 501);
     }
 

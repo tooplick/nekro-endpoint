@@ -1,0 +1,8 @@
+packages:
+  - "."
+
+onlyBuiltDependencies:
+  - "@swc/core"
+  - esbuild
+  - sharp
+  - workerd
